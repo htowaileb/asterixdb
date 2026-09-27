@@ -18,6 +18,7 @@
  */
 package org.apache.hyracks.cloud.util;
 
+import java.io.IOException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -25,15 +26,21 @@ import org.apache.hyracks.api.exceptions.HyracksDataException;
 import org.apache.hyracks.cloud.io.request.ICloudRequest;
 import org.junit.Assert;
 import org.junit.Test;
+import org.mockito.Mockito;
 
 import com.azure.core.exception.AzureException;
+import com.azure.core.exception.HttpResponseException;
+import com.azure.core.http.HttpResponse;
+import com.google.cloud.BaseServiceException;
 
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.exception.SdkServiceException;
 
 /**
  * Asserts that a failure raised by a cloud SDK enters the retry loop instead of propagating on the first attempt.
  * Azure was previously absent from {@link CloudRetryableRequestUtil}'s catch clause, so an Azure failure aborted the
- * operation immediately while the equivalent AWS failure was retried.
+ * operation immediately while the equivalent AWS failure was retried. A client error is the exception: it is reported
+ * on the first attempt, whichever SDK raised it.
  */
 public class CloudRetryableRequestUtilTest {
 
@@ -45,6 +52,74 @@ public class CloudRetryableRequestUtilTest {
     @Test
     public void awsFailureIsRetried() throws HyracksDataException {
         assertRetriedOnce(() -> SdkServiceException.builder().statusCode(503).message("simulated AWS failure").build());
+    }
+
+    @Test
+    public void retriableClientErrorsAreRetried() throws HyracksDataException {
+        for (int status : new int[] { 408, 429 }) {
+            assertRetriedOnce(() -> awsStatus(status));
+            assertRetriedOnce(() -> gcsStatus(status));
+            assertRetriedOnce(() -> azureStatus(status));
+        }
+    }
+
+    /** A refused credential or a missing object does not change by waiting, so it is reported on the first attempt. */
+    @Test
+    public void clientErrorFailsFast() {
+        for (int status : new int[] { 400, 403, 404, 409, 412 }) {
+            assertNotRetried(() -> awsStatus(status));
+            assertNotRetried(() -> gcsStatus(status));
+            assertNotRetried(() -> azureStatus(status));
+            assertNotRetried(() -> SdkClientException.create("wrapped", awsStatus(status)));
+        }
+    }
+
+    @Test
+    public void clientErrors() {
+        Assert.assertTrue(CloudRetryableRequestUtil.isClientError(awsStatus(404)));
+        Assert.assertTrue(CloudRetryableRequestUtil.isClientError(new RuntimeException("a", awsStatus(403))));
+        Assert.assertTrue(CloudRetryableRequestUtil.isClientError(gcsStatus(403)));
+        Assert.assertTrue(CloudRetryableRequestUtil.isClientError(azureStatus(404)));
+        Assert.assertFalse(CloudRetryableRequestUtil.isClientError(awsStatus(408)));
+        Assert.assertFalse(CloudRetryableRequestUtil.isClientError(awsStatus(429)));
+        Assert.assertFalse(CloudRetryableRequestUtil.isClientError(awsStatus(503)));
+        Assert.assertFalse(CloudRetryableRequestUtil.isClientError(gcsStatus(0)));
+        Assert.assertFalse(CloudRetryableRequestUtil.isClientError(new HttpResponseException("no response", null)));
+        Assert.assertFalse(CloudRetryableRequestUtil.isClientError(new IOException("reset")));
+        RuntimeException first = new RuntimeException("first");
+        RuntimeException second = new RuntimeException("second");
+        first.initCause(second);
+        second.initCause(first);
+        Assert.assertFalse(CloudRetryableRequestUtil.isClientError(first));
+    }
+
+    private static SdkServiceException awsStatus(int status) {
+        return SdkServiceException.builder().statusCode(status).message("status " + status).build();
+    }
+
+    private static BaseServiceException gcsStatus(int status) {
+        return new BaseServiceException(
+                BaseServiceException.ExceptionData.from(status, "status " + status, null, false)) {
+            private static final long serialVersionUID = 1L;
+        };
+    }
+
+    private static HttpResponseException azureStatus(int status) {
+        HttpResponse response = Mockito.mock(HttpResponse.class);
+        Mockito.when(response.getStatusCode()).thenReturn(status);
+        return new HttpResponseException("status " + status, response);
+    }
+
+    private static void assertNotRetried(Supplier<RuntimeException> failure) {
+        AtomicInteger attempts = new AtomicInteger();
+        ICloudRequest request = () -> {
+            attempts.incrementAndGet();
+            throw failure.get();
+        };
+        Assert.assertThrows(HyracksDataException.class,
+                () -> CloudRetryableRequestUtil.runWithNoRetryOnInterruption(request));
+        Assert.assertThrows(HyracksDataException.class, () -> CloudRetryableRequestUtil.run(request));
+        Assert.assertEquals(2, attempts.get());
     }
 
     /**
