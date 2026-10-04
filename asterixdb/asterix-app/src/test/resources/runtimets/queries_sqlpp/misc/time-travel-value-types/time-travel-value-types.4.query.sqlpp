@@ -17,7 +17,6 @@
  * under the License.
  */
 
-// known limitation: a field of an open object is typed ANY, which constant folding leaves alone so the record stays open
-// expect: ASX1266, the value could not be resolved
+// a field of an object built along the way is typed ANY => resolves to 5, where a missing field would be rejected
 use ttvt;
 select value count(*) from ds at snapshot object_put({}, "id", 5).id;

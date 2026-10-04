@@ -7376,7 +7376,11 @@
     <test-case FilePath="misc">
       <compilation-unit name="time-travel-value-types">
         <output-dir compare="Text">time-travel-value-types</output-dir>
-        <expected-error>ASX1266: Time travel value could not be resolved while compiling the query</expected-error>
+        <expected-error>ASX1265: Invalid 'AT SNAPSHOT' value: expected an integer or a string, but got object</expected-error>
+        <expected-error>ASX1265: Invalid 'AT SNAPSHOT' value: expected an integer or a string, but got array</expected-error>
+        <expected-error>ASX1265: Invalid 'AT SNAPSHOT' value: expected an integer or a string, but got missing</expected-error>
+        <expected-error>ASX1265: Invalid 'AT SNAPSHOT' value: expected an integer or a string, but got missing</expected-error>
+        <expected-error>ASX1265: Invalid 'AT SNAPSHOT' value: expected an integer or a string, but got date</expected-error>
         <expected-error>ASX1266: Time travel value could not be resolved while compiling the query</expected-error>
         <expected-error>ASX1266: Time travel value could not be resolved while compiling the query</expected-error>
       </compilation-unit>

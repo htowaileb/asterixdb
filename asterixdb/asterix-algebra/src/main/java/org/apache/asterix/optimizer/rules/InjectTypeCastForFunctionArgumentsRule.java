@@ -69,6 +69,13 @@ public class InjectTypeCastForFunctionArgumentsRule implements IAlgebraicRewrite
         FUN_TO_ARG_CHECKER.put(function, argChecker);
     }
 
+    /**
+     * Whether this rule casts arguments of the function to the type the call produces.
+     */
+    static boolean castsArgumentsOf(FunctionIdentifier function) {
+        return FUN_TO_ARG_CHECKER.containsKey(function);
+    }
+
     @Override
     public boolean rewritePost(Mutable<ILogicalOperator> opRef, IOptimizationContext context)
             throws AlgebricksException {
