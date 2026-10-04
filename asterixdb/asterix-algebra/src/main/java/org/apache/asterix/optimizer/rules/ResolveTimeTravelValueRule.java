@@ -32,7 +32,9 @@ import org.apache.asterix.om.base.ATime;
 import org.apache.asterix.om.base.IAObject;
 import org.apache.asterix.om.constants.AsterixConstantValue;
 import org.apache.asterix.om.functions.BuiltinFunctions;
+import org.apache.asterix.om.typecomputer.impl.TypeComputeUtils;
 import org.apache.asterix.om.types.ATypeTag;
+import org.apache.asterix.om.types.IAType;
 import org.apache.asterix.optimizer.rules.visitor.ConstantFoldingVisitor;
 import org.apache.asterix.runtime.evaluators.functions.temporal.CurrentTemporalValueUtil;
 import org.apache.commons.lang3.mutable.Mutable;
@@ -43,11 +45,13 @@ import org.apache.hyracks.algebricks.core.algebra.base.IOptimizationContext;
 import org.apache.hyracks.algebricks.core.algebra.base.LogicalExpressionTag;
 import org.apache.hyracks.algebricks.core.algebra.expressions.AbstractFunctionCallExpression;
 import org.apache.hyracks.algebricks.core.algebra.expressions.ConstantExpression;
+import org.apache.hyracks.algebricks.core.algebra.expressions.IVariableTypeEnvironment;
 import org.apache.hyracks.algebricks.core.algebra.expressions.ScalarFunctionCallExpression;
 import org.apache.hyracks.algebricks.core.algebra.functions.FunctionIdentifier;
 import org.apache.hyracks.algebricks.core.algebra.operators.logical.AbstractUnnestNonMapOperator;
 import org.apache.hyracks.algebricks.core.algebra.operators.logical.TimeTravel;
 import org.apache.hyracks.algebricks.core.rewriter.base.IAlgebraicRewriteRule;
+import org.apache.hyracks.api.exceptions.HyracksDataException;
 import org.apache.hyracks.api.exceptions.SourceLocation;
 import org.apache.hyracks.util.LogRedactionUtil;
 
@@ -68,7 +72,7 @@ import org.apache.hyracks.util.LogRedactionUtil;
  */
 public class ResolveTimeTravelValueRule implements IAlgebraicRewriteRule {
 
-    private final ConstantFoldingVisitor cfv;
+    private final TimeTravelValueFoldingVisitor cfv;
 
     public ResolveTimeTravelValueRule(ICcApplicationContext appCtx) {
         cfv = new TimeTravelValueFoldingVisitor(appCtx);
@@ -93,8 +97,11 @@ public class ResolveTimeTravelValueRule implements IAlgebraicRewriteRule {
             context.markPlanNotReusable();
         }
         replaceWallClockCalls(valueRef, System.currentTimeMillis());
-        // a function that needs state only a running job has fails with a checked exception, which constant
-        // folding absorbs by leaving the call unfolded; it is reported below as unresolved
+        IVariableTypeEnvironment env = op.computeInputTypeEnvironment(context);
+        accessClosedFieldsByIndex(valueRef, env);
+        cfv.setTypeEnvironment(env);
+        // a function that needs state only a running job has fails when evaluated here, and the call is left
+        // unfolded; it is reported below as unresolved
         cfv.transform(valueRef);
         ILogicalExpression value = valueRef.getValue();
         if (value.getExpressionTag() == LogicalExpressionTag.CONSTANT) {
@@ -151,6 +158,29 @@ public class ResolveTimeTravelValueRule implements IAlgebraicRewriteRule {
     }
 
     /**
+     * A lookup by name searches only the open part of an object, so a field of the closed part reads as missing
+     * -- and {@code if_missing} then picks its fallback -- until {@link ByNameToByIndexFieldAccessRule} has
+     * rewritten the access to one by index. That rule runs after the value is resolved, so the rewrite it would
+     * make is made here first.
+     */
+    private static void accessClosedFieldsByIndex(Mutable<ILogicalExpression> exprRef, IVariableTypeEnvironment env)
+            throws AlgebricksException {
+        ILogicalExpression expr = exprRef.getValue();
+        if (expr.getExpressionTag() != LogicalExpressionTag.FUNCTION_CALL) {
+            return;
+        }
+        AbstractFunctionCallExpression call = (AbstractFunctionCallExpression) expr;
+        for (Mutable<ILogicalExpression> arg : call.getArguments()) {
+            accessClosedFieldsByIndex(arg, env);
+        }
+        if (BuiltinFunctions.FIELD_ACCESS_BY_NAME.equals(call.getFunctionIdentifier())) {
+            IAType recordType = (IAType) env.getType(call.getArguments().get(0).getValue());
+            ByNameToByIndexFieldAccessRule.rewriteFieldAccess(exprRef, call,
+                    TypeComputeUtils.getActualType(recordType));
+        }
+    }
+
+    /**
      * A job clock function reads the job start time. A job does not exist while a time travel value is resolved,
      * so it can never be reduced here; the immediate variant registered for it reads the wall clock and can.
      */
@@ -191,13 +221,69 @@ public class ResolveTimeTravelValueRule implements IAlgebraicRewriteRule {
      */
     private static final class TimeTravelValueFoldingVisitor extends ConstantFoldingVisitor {
 
+        private IVariableTypeEnvironment typeEnv;
+
         TimeTravelValueFoldingVisitor(ICcApplicationContext appCtx) {
             super(appCtx);
+        }
+
+        void setTypeEnvironment(IVariableTypeEnvironment typeEnv) {
+            this.typeEnv = typeEnv;
         }
 
         @Override
         protected boolean isFoldable(ScalarFunctionCallExpression expr) {
             return true;
+        }
+
+        /**
+         * Constant folding leaves a call typed ANY or as a union, so that an open object in a plan stays open.
+         * This value is read once and never rewritten, so whatever is left is evaluated in one piece instead: an
+         * object built along the way is only ever read by the call around it, and is never turned into a constant
+         * of its own.
+         */
+        @Override
+        public boolean transform(Mutable<ILogicalExpression> exprRef) throws AlgebricksException {
+            boolean changed = super.transform(exprRef);
+            ILogicalExpression expr = exprRef.getValue();
+            if (expr.getExpressionTag() != LogicalExpressionTag.FUNCTION_CALL || !isEvaluable(expr)) {
+                return changed;
+            }
+            try {
+                exprRef.setValue(evaluate((ScalarFunctionCallExpression) expr));
+                return true;
+            } catch (HyracksDataException | AlgebricksException | RuntimeException e) {
+                // a function that reads the running job, e.g. get_job_param, finds no task context here and
+                // fails with an unchecked exception; the unresolved value is reported by the rule
+                return changed;
+            }
+        }
+
+        private boolean isEvaluable(ILogicalExpression expr) throws AlgebricksException {
+            if (expr.getExpressionTag() == LogicalExpressionTag.CONSTANT) {
+                return true;
+            }
+            if (!(expr instanceof ScalarFunctionCallExpression call) || !canEvaluate(call)) {
+                return false;
+            }
+            boolean casts = InjectTypeCastForFunctionArgumentsRule.castsArgumentsOf(call.getFunctionIdentifier());
+            for (Mutable<ILogicalExpression> arg : call.getArguments()) {
+                if (!isEvaluable(arg.getValue()) || (casts && !isScalar(arg.getValue()))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * The arguments of a call such as {@code CASE} are cast to the type the call produces before a query runs,
+         * and are evaluated here without that cast. A scalar is the same either way, but an object keeps the
+         * layout of its own type, and the call around it reads it as laid out in the produced type: a field read
+         * by index is then read from the wrong place, and comes back as the wrong value.
+         */
+        private boolean isScalar(ILogicalExpression expr) throws AlgebricksException {
+            ATypeTag tag = TypeComputeUtils.getActualType((IAType) typeEnv.getType(expr)).getTypeTag();
+            return tag != ATypeTag.ANY && !tag.isDerivedType();
         }
     }
 }

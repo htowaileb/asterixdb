@@ -17,7 +17,6 @@
  * under the License.
  */
 
-// known limitation: branches of different types make the CASE a union, which constant folding leaves alone
-// expect: ASX1266, the value could not be resolved
+// branches of different types make the CASE a union; the branch taken is a scalar => resolves
 use ttvt;
 select value count(*) from ds at snapshot CASE WHEN true THEN 5 ELSE "x" END;

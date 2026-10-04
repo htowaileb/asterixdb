@@ -17,8 +17,7 @@
  * under the License.
  */
 
-// known limitation: a field of a closed object is left for the rule that rewrites it to an index access, which runs
-// after the value is resolved
-// expect: ASX1266, the value could not be resolved
+// a field of a closed object => resolves to 5; read by name it would be missing, since a lookup by name searches only
+// the open part
 use ttvt;
 select value count(*) from ds at snapshot {"id": 5}.id;

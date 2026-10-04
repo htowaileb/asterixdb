@@ -165,7 +165,7 @@ public class ByNameToByIndexFieldAccessRule implements IAlgebraicRewriteRule {
     }
 
     // Rewrites field-access-by-name into field-access-by-index if possible.
-    private static boolean rewriteFieldAccess(Mutable<ILogicalExpression> exprRef, AbstractFunctionCallExpression fce,
+    static boolean rewriteFieldAccess(Mutable<ILogicalExpression> exprRef, AbstractFunctionCallExpression fce,
             IAType t) {
         if (t.getTypeTag() != ATypeTag.OBJECT) {
             return false;

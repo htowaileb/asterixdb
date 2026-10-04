@@ -239,34 +239,47 @@ public class ConstantFoldingVisitor implements ILogicalExpressionVisitor<Pair<Bo
                 return Pair.of(true, constantExpression);
             }
 
-            IScalarEvaluatorFactory fact = jobGenCtx.getExpressionRuntimeProvider().createEvaluatorFactory(expr,
-                    _emptyTypeEnv, _emptySchemas, jobGenCtx);
-
-            warningCollector.clear();
-            IScalarEvaluator eval = fact.createScalarEvaluator(this);
-            eval.evaluate(null, p);
-            IAType returnType = (IAType) _emptyTypeEnv.getType(expr);
-            ATypeTag runtimeType = PointableHelper.getTypeTag(p);
-            if (runtimeType.isDerivedType()) {
-                returnType = TypeComputeUtils.getActualType(returnType);
-            } else {
-                returnType = TypeTagUtil.getBuiltinTypeByTag(runtimeType);
-            }
-            @SuppressWarnings("rawtypes")
-            ISerializerDeserializer serde =
-                    jobGenCtx.getSerializerDeserializerProvider().getSerializerDeserializer(returnType);
-            bbis.setByteBuffer(ByteBuffer.wrap(p.getByteArray(), p.getStartOffset(), p.getLength()), 0);
-            IAObject o = (IAObject) serde.deserialize(dis);
-            warningCollector.getWarnings(optContext.getWarningCollector());
-            ConstantExpression constantExpression = new ConstantExpression(new AsterixConstantValue(o));
-            constantExpression.setSourceLocation(expr.getSourceLocation());
-            return Pair.of(true, constantExpression);
+            return Pair.of(true, evaluate(expr));
         } catch (HyracksDataException | AlgebricksException e) {
             if (AlgebricksConfig.ALGEBRICKS_LOGGER.isTraceEnabled()) {
                 AlgebricksConfig.ALGEBRICKS_LOGGER.trace("Exception caught at constant folding: " + e, e);
             }
             return Pair.of(false, null);
         }
+    }
+
+    /**
+     * Evaluates a call that reads no variables, together with every call nested in it.
+     *
+     * @return the result, as a constant carrying the call's source location
+     * @throws HyracksDataException or AlgebricksException if the call cannot be evaluated at compile time
+     */
+    protected ConstantExpression evaluate(ScalarFunctionCallExpression expr)
+            throws HyracksDataException, AlgebricksException {
+        IScalarEvaluatorFactory fact = jobGenCtx.getExpressionRuntimeProvider().createEvaluatorFactory(expr,
+                _emptyTypeEnv, _emptySchemas, jobGenCtx);
+
+        warningCollector.clear();
+        IScalarEvaluator eval = fact.createScalarEvaluator(this);
+        eval.evaluate(null, p);
+        IAType returnType = (IAType) _emptyTypeEnv.getType(expr);
+        ATypeTag runtimeType = PointableHelper.getTypeTag(p);
+        if (runtimeType.isDerivedType()) {
+            returnType = TypeComputeUtils.getActualType(returnType);
+        } else {
+            returnType = TypeTagUtil.getBuiltinTypeByTag(runtimeType);
+        }
+        @SuppressWarnings("rawtypes")
+        ISerializerDeserializer serde =
+                jobGenCtx.getSerializerDeserializerProvider().getSerializerDeserializer(returnType);
+        // the stream reads from the start of the array, not of the wrapped region: a result inside a larger value,
+        // such as a field of an object, does not start at 0
+        bbis.setByteBuffer(ByteBuffer.wrap(p.getByteArray(), p.getStartOffset(), p.getLength()), p.getStartOffset());
+        IAObject o = (IAObject) serde.deserialize(dis);
+        warningCollector.getWarnings(optContext.getWarningCollector());
+        ConstantExpression constantExpression = new ConstantExpression(new AsterixConstantValue(o));
+        constantExpression.setSourceLocation(expr.getSourceLocation());
+        return constantExpression;
     }
 
     @Override
@@ -380,7 +393,10 @@ public class ConstantFoldingVisitor implements ILogicalExpressionVisitor<Pair<Bo
         return expr.isFunctional();
     }
 
-    private boolean canConstantFold(ScalarFunctionCallExpression function) throws AlgebricksException {
+    /**
+     * Whether the call can be evaluated on the cluster controller at all, regardless of its arguments.
+     */
+    protected boolean canEvaluate(ScalarFunctionCallExpression function) {
         // skip external functions because they're not available at compile time (on CC)
         IFunctionInfo fi = function.getFunctionInfo();
         if (fi.isExternal()) {
@@ -392,10 +408,15 @@ public class ConstantFoldingVisitor implements ILogicalExpressionVisitor<Pair<Bo
             return false;
         }
         // a sketch's K and memory can be set per query, but folding sees only the service's settings
-        if (fid.equals(BuiltinFunctions.SCALAR_SQL_THETA_SKETCH)
-                || fid.equals(BuiltinFunctions.SCALAR_SQL_KLL_SKETCH)) {
+        return !fid.equals(BuiltinFunctions.SCALAR_SQL_THETA_SKETCH)
+                && !fid.equals(BuiltinFunctions.SCALAR_SQL_KLL_SKETCH);
+    }
+
+    private boolean canConstantFold(ScalarFunctionCallExpression function) throws AlgebricksException {
+        if (!canEvaluate(function)) {
             return false;
         }
+        FunctionIdentifier fid = function.getFunctionIdentifier();
         IAType returnType = (IAType) _emptyTypeEnv.getType(function);
         // skip all functions that would produce records/arrays/multisets (derived types) in their open format
         // this is because constant folding them will make them closed (currently)
